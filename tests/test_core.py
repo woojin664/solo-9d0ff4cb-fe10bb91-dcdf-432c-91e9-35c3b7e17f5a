@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from tape_library.core import MergeWriteError, TapeError, TapeLibrary
+from tape_library.core import CloseWriteError, MergeWriteError, TapeError, TapeLibrary
 from tape_library.seed import seed_demo_data
 
 
@@ -360,3 +360,187 @@ def test_legacy_retire_before_location_in_history(seeded):
     tape = seeded.get_tape("TAPE-0013")
     assert [h["type"] for h in tape["history"]] == ["location", "retire"]
     assert tape["status"] == "retired"
+
+
+# ------------------------------------------------------------------ 结束盘点结果固化
+
+
+def _do_partial_inventory(lib):
+    """开始盘点、制造重复扫描 / 未扫 / 目录外扫描，并归并回收开始目录的旧段。"""
+    inv = lib.start_inventory("值班员")
+    # 同一条码扫两次：必须以最后一次扫描为准
+    lib.check_inventory(inv["id"], "TAPE-0001", True, "值班员")
+    lib.check_inventory(inv["id"], "TAPE-0001", False, "值班员")
+    lib.check_inventory(inv["id"], "TAPE-0002", True, "值班员")
+    # 目录外条码
+    lib.place("TAPE-0021X", "B-12-01", "值班员")
+    lib.check_inventory(inv["id"], "TAPE-0021X", True, "值班员", "货架多出的带")
+    # 归并并回收开始目录引用的旧段
+    s = seg(lib)
+    lib.merge_adjacent(s[0]["id"], s[1]["id"])
+    return inv
+
+
+def test_close_persists_full_result_including_pending_and_extras(seeded):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    open_progress = seeded.inventory_progress(inv_id)
+    assert open_progress["stats"]["pending"] > 0
+
+    result = seeded.close_inventory(inv_id)
+    assert result["inventory"]["status"] == "closed"
+
+    result_file = seeded.inventories_dir / inv_id / "result.json"
+    payload = json.loads(result_file.read_text(encoding="utf-8"))
+    assert payload["inventory_id"] == inv_id
+    assert {r["barcode"] for r in payload["expected"]} == {
+        r["barcode"] for r in open_progress["expected"]
+    }
+    # 从未扫描的条码仍标为未盘
+    pending = {r["barcode"] for r in payload["expected"] if r["status"] == "pending"}
+    assert pending, "应当存在未扫描条码"
+    # 每个条码以最后一次扫描为准：TAPE-0001 最后登记的是“未见”
+    row_1 = next(r for r in payload["expected"] if r["barcode"] == "TAPE-0001")
+    assert row_1["status"] == "missing"
+    # 目录外扫描单列
+    assert [e["barcode"] for e in payload["extras"]] == ["TAPE-0021X"]
+
+    # 结束后页面/API 用的进度直接来自固化结果，未盘条码不再消失
+    closed_progress = seeded.inventory_progress(inv_id)
+    assert closed_progress["closed"] is True
+    assert len(closed_progress["expected"]) == open_progress["stats"]["total"]
+    assert closed_progress["stats"]["pending"] == open_progress["stats"]["pending"]
+    assert closed_progress["extras"][0]["barcode"] == "TAPE-0021X"
+
+
+def test_closed_result_survives_merge_gc_catalog_changes_and_restart(seeded):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    seeded.close_inventory(inv_id)
+    before = seeded.inventory_progress(inv_id)
+
+    # 结束后继续归并 / 回收 / 改目录
+    s = seg(seeded)
+    if len(s) >= 2:
+        seeded.merge_adjacent(s[0]["id"], s[1]["id"])
+    seeded.collect_garbage()
+    seeded.place("TAPE-0001", "Z-01-01", "值班员")
+    seeded.place("TAPE-NEW-1", "Z-02-02", "值班员")
+
+    # 重启：开始目录的旧段已不在，结果仍是同一份
+    reopened = TapeLibrary(seeded.root)
+    after = reopened.inventory_progress(inv_id)
+    assert after["closed"] is True
+    assert after["expected"] == before["expected"]
+    assert after["extras"] == before["extras"]
+    assert after["stats"] == before["stats"]
+    # 快照保护目录已解除
+    assert not reopened._protected_dir(inv_id).exists()
+
+
+def test_close_simulated_failure_keeps_inventory_open_and_snapshot_readable(seeded):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    protected = seeded._protected_dir(inv_id)
+    protected_before = sorted(p.name for p in protected.iterdir())
+    assert protected_before
+
+    with pytest.raises(CloseWriteError):
+        seeded.close_inventory(inv_id, simulate_failure=True)
+
+    # 盘点保持进行中
+    assert seeded.get_inventory(inv_id)["status"] == "open"
+    # 保护链接一个没少，开始目录仍可读
+    assert sorted(p.name for p in protected.iterdir()) == protected_before
+    assert seeded.snapshot_lookup(inv_id, "TAPE-0001")["snapshot_shelf"] == "A-01-01"
+    # 没有结果文件、没有半成品临时文件
+    assert not (seeded.inventories_dir / inv_id / "result.json").exists()
+    assert not list(seeded.inventories_dir.glob("*/*.tmp"))
+    # 已有扫描照常可见，仍可补扫
+    progress = seeded.inventory_progress(inv_id)
+    assert next(r for r in progress["expected"] if r["barcode"] == "TAPE-0002")["status"] == "found"
+    seeded.check_inventory(inv_id, "TAPE-0003", True, "值班员")
+    # 重试结束成功
+    ok = seeded.close_inventory(inv_id)
+    assert ok["inventory"]["status"] == "closed"
+    assert json.loads((seeded.inventories_dir / inv_id / "result.json").read_text())["stats"]
+
+
+def test_close_result_write_failure_rolls_back(seeded, monkeypatch):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    protected = seeded._protected_dir(inv_id)
+    protected_before = sorted(p.name for p in protected.iterdir())
+
+    real_write = seeded._write_json_atomic
+
+    def failing_write(path, payload):
+        if path == seeded._result_path(inv_id):
+            raise OSError("磁盘已满（模拟）")
+        return real_write(path, payload)
+
+    monkeypatch.setattr(seeded, "_write_json_atomic", failing_write)
+    with pytest.raises(CloseWriteError):
+        seeded.close_inventory(inv_id)
+
+    assert seeded.get_inventory(inv_id)["status"] == "open"
+    assert sorted(p.name for p in protected.iterdir()) == protected_before
+    assert seeded.snapshot_lookup(inv_id, "TAPE-0001")["snapshot_shelf"] == "A-01-01"
+    assert not list(seeded.inventories_dir.glob("*/*.tmp"))
+    # 恢复写盘后重试成功
+    monkeypatch.undo()
+    ok = seeded.close_inventory(inv_id)
+    assert ok["inventory"]["status"] == "closed"
+
+
+def test_close_state_write_failure_keeps_inventory_open(seeded, monkeypatch):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    protected = seeded._protected_dir(inv_id)
+    protected_before = sorted(p.name for p in protected.iterdir())
+
+    real_save = seeded._save_state
+
+    def failing_save(state=None):
+        # 只让结束盘点那一次 state.json 提交失败
+        failing_save.calls += 1
+        if failing_save.calls == 1:
+            raise OSError("state.json 写入失败（模拟）")
+        return real_save(state)
+
+    failing_save.calls = 0
+    monkeypatch.setattr(seeded, "_save_state", failing_save)
+    with pytest.raises(CloseWriteError):
+        seeded.close_inventory(inv_id)
+
+    # 内存与磁盘上的状态都仍是进行中；保护链接未解除
+    assert seeded.get_inventory(inv_id)["status"] == "open"
+    on_disk = json.loads(seeded.state_path.read_text(encoding="utf-8"))
+    disk_inv = next(i for i in on_disk["inventories"] if i["id"] == inv_id)
+    assert disk_inv["status"] == "open"
+    assert sorted(p.name for p in protected.iterdir()) == protected_before
+    # 已有扫描仍可见，可补扫、可重试
+    seeded.check_inventory(inv_id, "TAPE-0004", True, "值班员")
+    monkeypatch.undo()
+    ok = seeded.close_inventory(inv_id)
+    assert ok["inventory"]["status"] == "closed"
+
+
+def test_failed_close_survives_restart(seeded):
+    inv = _do_partial_inventory(seeded)
+    inv_id = inv["id"]
+    with pytest.raises(CloseWriteError):
+        seeded.close_inventory(inv_id, simulate_failure=True)
+
+    reopened = TapeLibrary(seeded.root)
+    assert reopened.get_inventory(inv_id)["status"] == "open"
+    # 重启后开始目录仍可读、已有扫描仍在、仍可补扫并结束
+    assert reopened.snapshot_lookup(inv_id, "TAPE-0001")["snapshot_shelf"] == "A-01-01"
+    progress = reopened.inventory_progress(inv_id)
+    assert next(r for r in progress["expected"] if r["barcode"] == "TAPE-0002")["status"] == "found"
+    reopened.check_inventory(inv_id, "TAPE-0005", True, "值班员")
+    ok = reopened.close_inventory(inv_id)
+    assert ok["inventory"]["status"] == "closed"
+    # 再重启，固化结果不变
+    again = TapeLibrary(seeded.root)
+    assert again.inventory_progress(inv_id)["closed"] is True

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request, url_for
 
-from .core import MergeWriteError, TapeError, TapeLibrary
+from .core import CloseWriteError, MergeWriteError, TapeError, TapeLibrary
 from .seed import seed_demo_data
 
 DATA_DIR = Path(os.environ.get("TAPE_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
@@ -228,8 +228,11 @@ def create_app(data_dir: str | os.PathLike[str] | None = None) -> Flask:
     @app.post("/api/inventories/<inv_id>/close")
     def api_close_inventory(inv_id: str):
         library = get_library()
+        payload = _payload()
         try:
-            result = library.close_inventory(inv_id)
+            result = library.close_inventory(inv_id, simulate_failure=bool(payload.get("simulate_failure")))
+        except CloseWriteError as exc:
+            return jsonify({"ok": False, "error": str(exc), "close_failed": True}), 409
         except TapeError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, **result})

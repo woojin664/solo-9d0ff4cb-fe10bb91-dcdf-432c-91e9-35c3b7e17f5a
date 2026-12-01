@@ -8,6 +8,9 @@
     <div>
       {% if not closed %}
         <button id="inventory-close" class="danger">结束盘点</button>
+        {% if demo_mode %}
+          <button id="inventory-close-simulate" class="secondary">演示结束写盘失败</button>
+        {% endif %}
       {% else %}
         <span class="pill sealed">已结束</span>
         <button id="inventory-gc" class="secondary">回收快照旧段</button>
@@ -75,11 +78,27 @@
     </ul>
   </div>
 </section>
+{% endif %}
 
 {% if extras %}
 <section class="card">
   <h2>目录外扫描</h2>
-  <p class="hint">这些条码不在开始盘点时的目录中；若后来登记了库位，会记录为目录外。</p>
+  <p class="hint">这些条码不在开始盘点时的目录中，单独列出；{% if closed %}已随盘点结果一起固化。{% else %}若后来登记了库位，会记录为目录外。{% endif %}</p>
+  {% if closed %}
+  <table class="inventories">
+    <thead><tr><th>条码</th><th>结果</th><th>扫描时间</th><th>备注</th></tr></thead>
+    <tbody>
+      {% for check in extras %}
+        <tr class="row-unexpected">
+          <td><code>{{ check.barcode }}</code></td>
+          <td><span class="pill {{ check.result }}">{{ check.result }}</span></td>
+          <td>{{ check.ts }}</td>
+          <td>{{ check.note or '—' }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
   <ul class="checklist">
     {% for check in extras %}
       <li class="row-unexpected">
@@ -89,19 +108,19 @@
       </li>
     {% endfor %}
   </ul>
+  {% endif %}
 </section>
-{% endif %}
 {% endif %}
 
 {% if closed %}
 <section class="card">
   <h2>盘点结果</h2>
-  <p class="hint">盘点已结束，快照不再保护旧段；下次归并或点击“回收快照旧段”时会回收不再被引用的旧段。</p>
+  <p class="hint">结果在结束盘点时已固化到 <code>inventories/{{ inventory.id }}/result.json</code>，按开始时的条码与库位核对；每个条码以最后一次扫描为准，从未扫描的仍标为“未盘”。之后归并回收旧段、目录变动或服务重启，都不会改变这份结果。</p>
   <table class="inventories">
     <thead><tr><th>条码</th><th>开始库位</th><th>结果</th><th>扫描时当前库位</th><th>时间</th></tr></thead>
     <tbody>
       {% for row in expected %}
-        <tr>
+        <tr class="row-{{ row.status }}">
           <td><code>{{ row.barcode }}</code></td>
           <td>{{ row.shelf }}</td>
           <td><span class="pill {{ row.status }}">{{ row.status }}</span></td>

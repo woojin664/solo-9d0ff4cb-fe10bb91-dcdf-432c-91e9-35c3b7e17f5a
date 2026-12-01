@@ -199,18 +199,35 @@
     });
   }
 
+  function closeInventory(button, simulate) {
+    const prompt = simulate
+      ? "演示结束写盘失败：将尝试结束盘点并在提交前模拟失败。结果与结束状态不会保存，盘点保持进行中，已有扫描照常可见。继续？"
+      : "结束盘点？结果会固化到盘点目录；成功后快照不再保护旧段，下次归并会回收。";
+    if (!confirm(prompt)) return;
+    withBusy(button, async () => {
+      try {
+        const data = await api("/api/inventories/" + inv.id + "/close", {
+          method: "POST",
+          body: JSON.stringify({ simulate_failure: simulate }),
+        });
+        notify("盘点已结束，结果已保存；回收旧段 " + (data.reclaimed.length || 0) + " 个。");
+        setTimeout(() => location.reload(), 500);
+      } catch (error) {
+        notify("结束失败：" + error.message + " 盘点仍在进行中，可补扫后重试。", true);
+        // 刷新一次，确认页面仍是进行中、已有扫描仍在
+        setTimeout(() => location.reload(), 1400);
+      }
+    });
+  }
+
   const closeButton = document.getElementById("inventory-close");
   if (closeButton) {
-    closeButton.addEventListener("click", () => {
-      if (!confirm("结束盘点？结束后快照不再保护旧段，下次归并会回收。")) return;
-      withBusy(closeButton, async () => {
-        try {
-          const data = await api("/api/inventories/" + inv.id + "/close", { method: "POST", body: "{}" });
-          notify("盘点已结束；回收旧段 " + (data.reclaimed.length || 0) + " 个。");
-          setTimeout(() => location.reload(), 500);
-        } catch (error) { notify(error.message, true); }
-      });
-    });
+    closeButton.addEventListener("click", () => closeInventory(closeButton, false));
+  }
+
+  const closeSimulateButton = document.getElementById("inventory-close-simulate");
+  if (closeSimulateButton) {
+    closeSimulateButton.addEventListener("click", () => closeInventory(closeSimulateButton, true));
   }
 
   const gcButton = document.getElementById("inventory-gc");

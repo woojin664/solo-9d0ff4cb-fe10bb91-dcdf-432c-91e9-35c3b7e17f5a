@@ -130,6 +130,58 @@ def test_api_inventory_lookup_after_close_404(client):
     assert resp.status_code == 404
 
 
+def test_api_close_failure_returns_409_and_keeps_open(client):
+    c, app = client
+    inv_id = c.post("/api/inventories", json={"operator": "值班员"}).json["inventory"]["id"]
+    c.post(f"/api/inventories/{inv_id}/check", json={"barcode": "TAPE-0002", "found": True})
+
+    resp = c.post(f"/api/inventories/{inv_id}/close", json={"simulate_failure": True})
+    assert resp.status_code == 409
+    assert resp.json["close_failed"] is True
+
+    # 盘点仍在进行中：扫描仍可登记，开始目录仍可查
+    progress = c.get(f"/api/inventories/{inv_id}").json
+    assert progress["closed"] is False
+    assert progress["stats"]["checked"] == 1
+    lookup = c.get(f"/api/inventories/{inv_id}/lookup/TAPE-0001")
+    assert lookup.status_code == 200
+    more = c.post(f"/api/inventories/{inv_id}/check", json={"barcode": "TAPE-0001", "found": True})
+    assert more.status_code == 200
+
+    # 重试结束成功
+    ok = c.post(f"/api/inventories/{inv_id}/close")
+    assert ok.status_code == 200
+    assert ok.json["inventory"]["status"] == "closed"
+
+
+def test_closed_inventory_page_shows_persisted_full_result(client):
+    c, app = client
+    inv_id = c.post("/api/inventories", json={"operator": "值班员"}).json["inventory"]["id"]
+    # 重复扫描同一码：最后一次为准；另扫一个目录外条码；部分条码不扫
+    c.post(f"/api/inventories/{inv_id}/check", json={"barcode": "TAPE-0001", "found": True})
+    c.post(f"/api/inventories/{inv_id}/check", json={"barcode": "TAPE-0001", "found": False})
+    c.post(f"/api/inventories/{inv_id}/check", json={"barcode": "TAPE-9001", "found": True})
+    c.post(f"/api/inventories/{inv_id}/close")
+
+    resp = c.get(f"/inventories/{inv_id}")
+    assert resp.status_code == 200
+    html = resp.data.decode("utf-8")
+    # 结果表仍包含全部开始目录条码，未扫的标为 pending（未盘）
+    assert "盘点结果" in html
+    assert "TAPE-0001" in html and "TAPE-0003" in html
+    assert "pending" in html
+    # 最后一次扫描（未见）生效
+    row = next(r for r in c.get(f"/api/inventories/{inv_id}").json["expected"]
+               if r["barcode"] == "TAPE-0001")
+    assert row["status"] == "missing"
+    # 目录外扫描单列展示
+    assert "目录外扫描" in html and "TAPE-9001" in html
+    # 结果文件已落盘
+    from pathlib import Path
+    result = Path(app.config["DATA_DIR"]) / "inventories" / inv_id / "result.json"
+    assert result.exists()
+
+
 def test_api_unknown_inventory_404(client):
     c, _ = client
     assert c.get("/inventories/inv-bogus").status_code == 404

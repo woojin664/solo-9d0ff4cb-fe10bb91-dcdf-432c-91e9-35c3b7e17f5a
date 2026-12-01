@@ -33,6 +33,10 @@ class MergeWriteError(TapeError):
     """归并写盘 / 提交失败，原段保持不变。"""
 
 
+class CloseWriteError(TapeError):
+    """盘点结束写盘失败：结果与状态都未提交，盘点保持进行中。"""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -182,8 +186,18 @@ class TapeLibrary:
                         finally:
                             self._protecting_inv_id = ""
 
+            # 已结束盘点的保护链接若因进程中断残留，重启时补做解除；结果文件不受影响。
+            for inv in self._state.get("inventories", []):
+                if inv.get("status") == "closed":
+                    self._release_protected_locked(inv)
+
             # 清理归并中断留下的临时文件（正式段文件不在清单中时由 GC 处理）
             for tmp in self.segments_dir.glob("*.tmp"):
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            for tmp in self.inventories_dir.glob("*/*.tmp"):
                 try:
                     tmp.unlink()
                 except OSError:
@@ -231,6 +245,9 @@ class TapeLibrary:
 
     def _protected_dir(self, inv_id: str) -> Path:
         return self.inventories_dir / inv_id / "protected"
+
+    def _result_path(self, inv_id: str) -> Path:
+        return self.inventories_dir / inv_id / "result.json"
 
     def _protect_segment_file(self, seg: dict[str, Any]) -> None:
         """开始盘点时只硬链接段文件进盘点目录：不复制内容，旧段被归并回收后快照仍可读。"""
@@ -831,63 +848,91 @@ class TapeLibrary:
                     continue
         return checks
 
+    def _build_report_locked(
+        self, inv: dict[str, Any], expected: dict[str, str], checks: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """按最后一次扫描生成完整结果：未扫的条码保持 pending，目录外扫描单列。"""
+        latest_by_expected: dict[str, dict[str, Any]] = {}
+        extras: dict[str, dict[str, Any]] = {}
+        for check in checks:
+            barcode = check.get("barcode", "")
+            if barcode in expected:
+                latest_by_expected[barcode] = check
+            else:
+                extras[barcode] = check
+
+        rows = []
+        counts: dict[str, int] = {
+            "pending": 0,
+            "found": 0,
+            "relocated": 0,
+            "missing": 0,
+            "retired_since": 0,
+            "retired_at_start": 0,
+        }
+        for barcode, shelf in sorted(expected.items(), key=lambda kv: (kv[1], kv[0])):
+            check = latest_by_expected.get(barcode)
+            row_status = "pending" if check is None else check.get("result", "unknown")
+            counts[row_status] = counts.get(row_status, 0) + 1
+            rows.append(
+                {
+                    "barcode": barcode,
+                    "shelf": shelf,
+                    "status": row_status,
+                    "check": check,
+                }
+            )
+        extras_rows = [extras[b] for b in sorted(extras)]
+        stats = {
+            **counts,
+            "total": len(expected),
+            "checked": len(expected) - counts["pending"],
+            "extra": len(extras_rows),
+        }
+        return {
+            "inventory": dict(inv),
+            "expected": rows,
+            "expected_count": len(expected),
+            "stats": stats,
+            "extras": extras_rows,
+            "closed": inv.get("status") != "open",
+        }
+
+    def _load_saved_result_locked(self, inv: dict[str, Any]) -> dict[str, Any]:
+        """读取结束时落盘的结果；结果文件缺失时才尝试从快照重算（兼容旧数据）。"""
+        path = self._result_path(inv["id"])
+        if path.exists():
+            with open(path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if not isinstance(payload, dict) or "expected" not in payload:
+                raise TapeError("盘点结果文件结构无效，请联系库管。")
+            payload["inventory"] = dict(inv)
+            payload["closed"] = True
+            payload.setdefault("extras", [])
+            payload.setdefault("expected_count", len(payload["expected"]))
+            payload.setdefault("stats", {})
+            return payload
+        # 兼容：旧版本结束时没有 result.json，只要快照段还在就现场重算。
+        expected, _ = self._snapshot_expected_locked(inv)
+        report = self._build_report_locked(inv, expected, self._read_checks(inv["id"]))
+        report["closed"] = True
+        return report
+
     def inventory_progress(self, inv_id: str) -> dict[str, Any]:
         with self.lock:
             inv = self.get_inventory(inv_id)
-            checks = self._read_checks(inv_id)
-            status = inv["status"]
-            if status == "open":
-                expected, retired_at_start = self._snapshot_expected_locked(inv)
-            else:
-                expected, retired_at_start = {}, set()
+            if inv["status"] != "open":
+                # 结束后只信任当时落盘的结果，归并回收旧段 / 目录变动 / 重启都不改变它。
+                return self._load_saved_result_locked(inv)
+            expected, _ = self._snapshot_expected_locked(inv)
+            return self._build_report_locked(inv, expected, self._read_checks(inv_id))
 
-            latest_by_expected: dict[str, dict[str, Any]] = {}
-            extras: dict[str, dict[str, Any]] = {}
-            for check in checks:
-                barcode = check.get("barcode", "")
-                if barcode in expected:
-                    latest_by_expected[barcode] = check
-                else:
-                    extras[barcode] = check
+    def close_inventory(self, inv_id: str, *, simulate_failure: bool = False) -> dict[str, Any]:
+        """结束盘点：先把完整结果落盘，再原子提交结束状态，最后才解除旧段保护。
 
-            rows = []
-            counts = {"pending": 0, "found": 0, "relocated": 0, "missing": 0, "retired_since": 0}
-            for barcode, shelf in sorted(expected.items(), key=lambda kv: (kv[1], kv[0])):
-                check = latest_by_expected.get(barcode)
-                if check is None:
-                    row_status = "pending"
-                else:
-                    row_status = check.get("result", "unknown")
-                if row_status in counts:
-                    counts[row_status] += 1
-                else:
-                    counts.setdefault(row_status, 0)
-                    counts[row_status] += 1
-                rows.append(
-                    {
-                        "barcode": barcode,
-                        "shelf": shelf,
-                        "status": row_status,
-                        "check": check,
-                    }
-                )
-            extras_rows = [extras[b] for b in sorted(extras)]
-            total_checked = len(expected) - counts["pending"]
-            return {
-                "inventory": inv,
-                "expected": rows,
-                "expected_count": len(expected),
-                "stats": {
-                    **counts,
-                    "total": len(expected),
-                    "checked": total_checked,
-                    "extra": len(extras_rows),
-                },
-                "extras": extras_rows,
-                "closed": status != "open",
-            }
-
-    def close_inventory(self, inv_id: str) -> dict[str, Any]:
+        任一步写盘失败都不改动盘点状态、不删除保护链接，盘点保持进行中，
+        值班员可继续查带 / 补扫并重试结束。
+        """
         with self.lock:
             inv = None
             for candidate in self._state["inventories"]:
@@ -898,10 +943,46 @@ class TapeLibrary:
                 raise TapeError("盘点会话不存在。")
             if inv["status"] != "open":
                 raise TapeError("该盘点已经结束。")
-            inv["status"] = "closed"
-            inv["closed_at"] = _now()
+
+            expected, retired_at_start = self._snapshot_expected_locked(inv)
+            checks = self._read_checks(inv_id)
+            report = self._build_report_locked(inv, expected, checks)
+            closed_at = _now()
+            result_payload = {
+                "version": STATE_VERSION,
+                "inventory_id": inv_id,
+                "closed_at": closed_at,
+                "snapshot": dict(inv["snapshot"]),
+                "expected_count": report["expected_count"],
+                "stats": report["stats"],
+                "expected": report["expected"],
+                "extras": report["extras"],
+                "retired_at_start": sorted(retired_at_start),
+                "note": "结束盘点时按最后一次扫描固化的结果；未扫描条码保持未盘。",
+            }
+            if simulate_failure:
+                raise CloseWriteError("模拟写盘失败（演示）：结果未提交，盘点保持进行中。")
+
+            # 1) 先固化结果（原子替换），失败则原样抛出，内存与磁盘均未变动。
+            try:
+                self._write_json_atomic(self._result_path(inv_id), result_payload)
+            except Exception as exc:
+                raise CloseWriteError(f"盘点结果写盘失败，盘点保持进行中：{exc}") from exc
+
+            # 2) 再原子提交结束状态；失败则结果文件留待下次重试覆盖，状态仍是进行中。
+            new_state = copy.deepcopy(self._state)
+            new_inv = next(i for i in new_state["inventories"] if i["id"] == inv_id)
+            new_inv["status"] = "closed"
+            new_inv["closed_at"] = closed_at
+            try:
+                self._save_state(new_state)
+            except Exception as exc:
+                raise CloseWriteError(f"盘点结束状态保存失败，盘点保持进行中：{exc}") from exc
+            self._state = new_state
+            inv = new_inv
+
+            # 3) 结果与状态都已 durable 后才解除该次盘点对旧段的保护。
             self._release_protected_locked(inv)
-            self._save_state()
             # 正在归并（写盘阶段不持锁）时先不回收，归并提交后会自行回收。
             if self._pending_segments:
                 return {"inventory": dict(inv), "reclaimed": []}
